@@ -74,14 +74,27 @@ def log_written_this_session(vault: Path, session_start: datetime) -> bool:
     return mtime > session_start
 
 
-def detect_project(cwd: str, vault: Path) -> str:
-    cwd_name = Path(cwd).name.lower()
+def _norm(s: str) -> str:
+    s = s.lower()
+    for c in "._ ":
+        s = s.replace(c, "-")
+    return s
+
+
+def detect_project(cwd: str, vault: Path) -> str | None:
+    """Return the vault project name for this cwd, or None if the project is
+    NOT registered in wiki/projects/. None means a personal project that does
+    not belong to the vault — the hook stays silent so private work never
+    leaks into the shared vault log."""
+    if not cwd:
+        return None
+    cwd_norm = _norm(Path(cwd).name)
     projects_dir = vault / "wiki" / "projects"
     if projects_dir.exists():
         for p in projects_dir.iterdir():
-            if p.name.lower() in cwd_name or cwd_name in p.name.lower():
+            if p.is_dir() and _norm(p.name) == cwd_norm:
                 return p.name
-    return cwd_name
+    return None
 
 
 def main() -> None:
@@ -101,9 +114,14 @@ def main() -> None:
     session_start = get_session_start(session_id)
     cleanup_old_sessions()
 
-    lead = load_lead(vault)
     cwd = event.get("cwd", "")
     project = detect_project(cwd, vault)
+    if project is None:
+        # Personal project not registered in this vault — do not enforce a
+        # vault log, so private work never leaks into the shared vault.
+        sys.exit(0)
+
+    lead = load_lead(vault)
     log_ok = log_written_this_session(vault, session_start)
 
     if not log_ok:
