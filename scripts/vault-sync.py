@@ -65,9 +65,19 @@ def ensure_git_identity():
         git("config user.email vault-sync@local")
 
 
+def sync_branch() -> str:
+    """The branch this daemon syncs — whatever HEAD is currently on (main,
+    master, …). Hardcoding 'main' silently breaks a vault on 'master' (push
+    fails 'src refspec main does not match any'). Falls back to 'main' only
+    if HEAD is detached/unknown."""
+    _, branch, _ = git("rev-parse --abbrev-ref HEAD")
+    return branch if branch and branch != "HEAD" else "main"
+
+
 def pull():
+    branch = sync_branch()
     for remote in get_remotes():
-        code, out, err = git(f"pull {remote} main")
+        code, out, err = git(f"pull {remote} {branch}")
         if code != 0 and err:
             log(f"PULL {remote} ERROR: {err[:120]}")
         elif "Already up to date" not in out and out:
@@ -85,8 +95,9 @@ def push():
         log(f"Commit error: {err or out}")
         return
     log(f"Committed: {out[:80]}")
+    branch = sync_branch()
     for remote in get_remotes():
-        code, _, err = git(f"push {remote} main")
+        code, _, err = git(f"push {remote} {branch}")
         if code != 0 and err:
             log(f"Push {remote} error: {err[:120]}")
         elif code == 0:
