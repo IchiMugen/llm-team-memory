@@ -5,3 +5,5 @@
 .DS_Store
 *.tmp
 *.swp
+scripts/vault-sync.log
+scripts/.vault-sync.lock

@@ -28,6 +28,65 @@ CHECK_INTERVAL = 2
 LOG = VAULT / "scripts" / "vault-sync.log"
 
 
+_lock_handle = None
+
+
+def acquire_single_instance_lock(wait: float = 5.0) -> bool:
+    """One daemon per vault, enforced by an OS file lock.
+
+    Two daemons against one vault both run `git add -A` / commit / push on a
+    2-second loop: they fight over index.lock and interleave each other's
+    commits. That state is easy to reach — see restart_if_updated for the
+    Windows watchdog race, and on Linux the cron line printed by
+    setup-autosync.py launches another instance every two minutes whether one
+    is running or not. The lock is held by the process, so the OS releases it
+    on any kind of death: no stale PID file to clean up. The short wait covers
+    a hand-off from a supervisor, which takes milliseconds.
+    """
+    global _lock_handle
+    lock_path = VAULT / "scripts" / ".vault-sync.lock"
+    deadline = time.time() + wait
+    while True:
+        f = None
+        try:
+            f = open(lock_path, "a+")
+            f.seek(0)
+            try:
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except ImportError:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_handle = f
+            return True
+        except OSError:
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            if time.time() >= deadline:
+                return False
+            time.sleep(1)
+
+
+def release_single_instance_lock():
+    global _lock_handle
+    if _lock_handle is None:
+        return
+    try:
+        import msvcrt
+        _lock_handle.seek(0)
+        msvcrt.locking(_lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
+        _lock_handle.close()
+    except Exception:
+        pass
+    _lock_handle = None
+
+
 def log(msg: str):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -84,40 +143,79 @@ def pull():
             log(f"Pulled from {remote}")
 
 
+_last_pushed: dict[str, str] = {}
+
+
+def push_commits():
+    """Push the branch to every remote whose last successful push was an
+    older HEAD.
+
+    Kept separate from push() because push() returns on "nothing to commit"
+    before it ever reaches a push. A commit made outside the daemon — you
+    write a note, commit it yourself, the working tree is clean — was
+    therefore never pushed: it sat local until some unrelated file change
+    happened to trigger an auto-commit. With two remotes that also let one
+    remote sit commits behind the other indefinitely, so a teammate syncing
+    from the lagging one reads stale docs. Called on the pull interval as
+    well, which levels the remotes after a pull. Costs nothing while HEAD has
+    not moved: no network call at all.
+    """
+    _, head, _ = git("rev-parse HEAD")
+    if not head:
+        return
+    branch = sync_branch()
+    for remote in get_remotes():
+        if _last_pushed.get(remote) == head:
+            continue
+        code, out, err = git(f"push {remote} {branch}")
+        if code == 0:
+            _last_pushed[remote] = head
+            if "Everything up-to-date" not in f"{out}{err}":
+                log(f"Pushed to {remote}")
+        elif err:
+            log(f"Push {remote} error: {err[:120]}")
+
+
 def push():
     ensure_git_identity()
     git("add -A")
     ts = datetime.now().strftime("%H:%M")
     code, out, err = git(f'commit -m "vault: auto-sync {ts}"')
-    if "nothing to commit" in out:
-        return
-    if code != 0:
-        log(f"Commit error: {err or out}")
-        return
-    log(f"Committed: {out[:80]}")
-    branch = sync_branch()
-    for remote in get_remotes():
-        code, _, err = git(f"push {remote} {branch}")
-        if code != 0 and err:
-            log(f"Push {remote} error: {err[:120]}")
-        elif code == 0:
-            log(f"Pushed to {remote}")
+    if "nothing to commit" not in out:
+        if code != 0:
+            log(f"Commit error: {err or out}")
+            return
+        log(f"Committed: {out[:80]}")
+    push_commits()
 
 
 def restart_if_updated(script_mtime: float) -> float:
+    """Exit when the script on disk changes; the supervisor starts the new one.
+
+    This used to spawn its own replacement and exit, which left two daemons
+    running. setup-autosync.py registers a watchdog that runs this process
+    *synchronously* in a loop (Run ..., True / Sleep 5000), so the moment this
+    one exited the watchdog started one of its own — alongside the child just
+    spawned here. Every edit to this script doubled the daemons, and they
+    stayed doubled. Worse, the survivor was then the detached child rather
+    than the watchdog's, so the watchdog kept relaunching instances forever.
+    Exiting and leaving the restart to whatever supervises the daemon keeps
+    exactly one: the Startup watchdog on Windows (≤5s), the cron line on
+    Linux (≤2min). Run by hand with no supervisor, it stops after an update
+    and says so in the log.
+    """
     current = Path(__file__).stat().st_mtime
     if current != script_mtime:
-        log("vault-sync.py updated - restarting...")
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__))],
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
-            close_fds=True,
-        )
+        log("vault-sync.py updated - exiting; supervisor will start the new one.")
+        release_single_instance_lock()
         sys.exit(0)
     return script_mtime
 
 
 def main():
+    if not acquire_single_instance_lock():
+        log(f"Another vault-sync already running for {VAULT} - exiting.")
+        return
     log(f"vault-sync started - watching {VAULT}")
     _, status, _ = git("status --porcelain")
     log(f"Status: {status[:120] if status else 'clean'}")
@@ -136,6 +234,7 @@ def main():
             if now - last_pull >= PULL_INTERVAL:
                 pull()
                 last_pull = now
+                push_commits()
                 script_mtime = restart_if_updated(script_mtime)
 
             if has_changes():
